@@ -1,0 +1,9 @@
+# codex87ch 用プロファイル: ローカルLLM (192.168.1.30 / Qwen3.6-35B)
+model = "qwen3.6-35b"
+model_provider = "litellm"
+
+[projects."/Users/test"]
+trust_level = "trusted"
+
+[tui.model_availability_nux]
+"gpt-5.5" = 1

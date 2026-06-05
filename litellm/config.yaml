@@ -1,0 +1,15 @@
+model_list:
+  - model_name: qwen3.6-35b
+    litellm_params:
+      model: hosted_vllm/mlx-community/Qwen3.6-35B-A3B-4bit
+      api_base: os.environ/MLX_API_BASE
+      api_key: "dummy"
+      use_chat_completions_api: true
+
+litellm_settings:
+  drop_params: true
+  callbacks: codex_fix.proxy_handler_instance
+
+router_settings:
+  allowed_fails: 100
+  cooldown_time: 0

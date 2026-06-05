@@ -1,0 +1,8 @@
+# ~/.codex/config.toml に追記する内容 (install.sh が自動で追記します)
+# 通常の `codex` はデフォルト(OpenAI)のまま。
+# ローカルLLMを使うときは `codex87ch` (= codex --profile local87ch) で起動する。
+
+[model_providers.litellm]
+name = "LiteLLM proxy -> local MLX server"
+base_url = "http://127.0.0.1:4000/v1"
+wire_api = "responses"

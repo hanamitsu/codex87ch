@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# codex87ch — Codex をローカルLLM (MacBook上のmlxサーバー) で起動するラッパー
+# 仕組み:
+#   1. LLMサーバー(ポート8080)のIPを自動探索 (前回のキャッシュ → 同一サブネットスキャン)
+#   2. LiteLLMプロキシ(:4000)が未起動なら裏で起動 (サーバーIPが変わっていたら再起動)
+#   3. codex --profile local87ch を起動
+# 対応環境: macOS / Linux / Windows (Git Bash)
+
+set -u
+
+PROXY_PORT=4000
+LLM_PORT=8080
+LITELLM_DIR="$HOME/.config/litellm"
+HOST_CACHE="$LITELLM_DIR/llm_host"        # 前回見つけたLLMサーバーIP
+PROXY_HOST_FILE="$LITELLM_DIR/proxy_host" # 現在のプロキシが向いているIP
+PROXY_URL="http://127.0.0.1:${PROXY_PORT}/v1/models"
+
+log() { echo "[codex87ch] $*" >&2; }
+
+# litellm / codex の場所を解決 (PATH上 → ~/.local/bin の順)
+find_cmd() {
+  if command -v "$1" >/dev/null 2>&1; then
+    command -v "$1"
+  elif [ -x "$HOME/.local/bin/$1" ]; then
+    printf '%s\n' "$HOME/.local/bin/$1"
+  else
+    return 1
+  fi
+}
+
+proxy_alive() {
+  curl -s -o /dev/null --connect-timeout 1 -H "Authorization: Bearer dummy" "$PROXY_URL"
+}
+
+# 指定IPでLLMサーバー(OpenAI互換API)が応答するか
+llm_alive() {
+  curl -s -m 2 "http://$1:${LLM_PORT}/v1/models" 2>/dev/null | grep -q '"id"'
+}
+
+# 自分のIPv4アドレスを取得 (OS別)
+local_ip() {
+  ip=""
+  case "$(uname -s 2>/dev/null)" in
+    Darwin)
+      for ifc in en0 en1 en2; do
+        ip=$(ipconfig getifaddr "$ifc" 2>/dev/null || true)
+        [ -n "$ip" ] && { echo "$ip"; return 0; }
+      done
+      ;;
+    Linux)
+      ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+      [ -n "$ip" ] && { echo "$ip"; return 0; }
+      ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -n1)
+      [ -n "$ip" ] && { echo "$ip"; return 0; }
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      ip=$(ipconfig 2>/dev/null | tr -d '\r' | sed -n 's/.*IPv4[^:]*: *\([0-9.]*\).*/\1/p' | head -n1)
+      [ -n "$ip" ] && { echo "$ip"; return 0; }
+      ;;
+  esac
+  return 1
+}
+
+# LLMサーバーのIPを決定: キャッシュが生きていればそれ、ダメなら/24をスキャン
+discover_llm_host() {
+  if [ -f "$HOST_CACHE" ]; then
+    cached=$(cat "$HOST_CACHE" 2>/dev/null)
+    if [ -n "$cached" ] && llm_alive "$cached"; then
+      echo "$cached"
+      return 0
+    fi
+    log "キャッシュのIP ($cached) が応答しません。再探索します"
+  fi
+
+  myip=$(local_ip) || { log "自分のIPを取得できませんでした"; return 1; }
+  base=${myip%.*}
+  log "LLMサーバーを探索中 (${base}.0/24 の ポート${LLM_PORT}, 10〜30秒ほど)..."
+
+  found_file=$(mktemp)
+  i=1
+  while [ "$i" -le 254 ]; do
+    (
+      if curl -s -m 1 "http://${base}.${i}:${LLM_PORT}/v1/models" 2>/dev/null | grep -q '"id"'; then
+        echo "${base}.${i}" >> "$found_file"
+      fi
+    ) &
+    # 同時実行を50程度に制限
+    while [ "$(jobs -r 2>/dev/null | wc -l)" -ge 50 ]; do sleep 0.2; done
+    i=$((i + 1))
+  done
+  wait
+
+  found=$(head -n1 "$found_file" 2>/dev/null)
+  rm -f "$found_file"
+  [ -n "$found" ] || return 1
+  echo "$found" > "$HOST_CACHE"
+  echo "$found"
+}
+
+LITELLM_BIN=$(find_cmd litellm) || { log "litellm が見つかりません"; exit 1; }
+CODEX_BIN=$(find_cmd codex) || { log "codex が見つかりません"; exit 1; }
+
+LLM_HOST=$(discover_llm_host) || {
+  log "LLMサーバーが見つかりませんでした。MacBook側でサーバーが起動しているか確認してください"
+  exit 1
+}
+log "LLMサーバー: ${LLM_HOST}:${LLM_PORT}"
+export MLX_API_BASE="http://${LLM_HOST}:${LLM_PORT}/v1"
+
+# サーバーIPが変わっていたら既存プロキシを再起動
+if proxy_alive && [ "$(cat "$PROXY_HOST_FILE" 2>/dev/null)" != "$LLM_HOST" ]; then
+  log "LLMサーバーのIPが変わったためプロキシを再起動します"
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "litellm.*--port ${PROXY_PORT}" 2>/dev/null
+    sleep 2
+  else
+    log "警告: pkill が無いため自動再起動できません。プロキシを手動で停止して再実行してください"
+    exit 1
+  fi
+fi
+
+if ! proxy_alive; then
+  log "LiteLLMプロキシを起動しています..."
+  (cd "$LITELLM_DIR" && nohup "$LITELLM_BIN" --config config.yaml --port "$PROXY_PORT" >> proxy.log 2>&1 &)
+  i=1
+  while [ "$i" -le 30 ]; do
+    proxy_alive && break
+    sleep 1
+    i=$((i + 1))
+  done
+  if ! proxy_alive; then
+    log "プロキシの起動に失敗しました。ログ: $LITELLM_DIR/proxy.log"
+    exit 1
+  fi
+  echo "$LLM_HOST" > "$PROXY_HOST_FILE"
+  log "プロキシ起動完了"
+fi
+
+exec "$CODEX_BIN" --profile local87ch "$@"
